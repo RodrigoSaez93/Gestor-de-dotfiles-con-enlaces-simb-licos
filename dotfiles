@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Gestor de dotfiles basado en enlaces simbólicos.
+
+El repositorio contiene un directorio ``home/`` cuya estructura refleja la de
+``$HOME``. Cada fichero dentro de ``home/`` se enlaza a su misma ruta relativa
+en ``$HOME``.
+
+Uso:
+    dotfiles link
+    dotfiles status
+    dotfiles adopt <fichero>
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent
+SOURCE_ROOT = REPO_ROOT / "home"
+HOME = Path.home()
+
+
+def display(path: Path) -> str:
+    """Muestra una ruta de forma abreviada si está dentro de $HOME."""
+    try:
+        rel = path.relative_to(HOME)
+    except ValueError:
+        return str(path)
+    return "~" if rel == Path(".") else f"~/{rel}"
+
+
+def iter_sources() -> list[Path]:
+    """Devuelve todos los ficheros de repo/home, incluidos enlaces simbólicos."""
+    if not SOURCE_ROOT.is_dir():
+        return []
+
+    sources: list[Path] = []
+    for root, dirs, files in os.walk(SOURCE_ROOT, followlinks=False):
+        root_path = Path(root)
+        # os.walk clasifica los enlaces a directorios como dirs; los tratamos
+        # como entradas enlazables y no descendemos en ellos.
+        for name in list(dirs):
+            entry = root_path / name
+            if entry.is_symlink():
+                dirs.remove(name)
+                files.append(name)
+        dirs.sort()
+        files.sort()
+        for name in files:
+            sources.append(root_path / name)
+
+    return sorted(sources)
+
+
+def link_points_to(link: Path, source: Path) -> bool:
+    """Indica si ``link`` es un enlace simbólico que apunta a ``source``."""
+    if not link.is_symlink():
+        return False
+    try:
+        raw_target = os.readlink(link)
+        target = Path(raw_target)
+        if not target.is_absolute():
+            target = link.parent / target
+        return os.path.realpath(target) == os.path.realpath(source)
+    except OSError:
+        return False
+
+
+def backup_name(target: Path) -> Path:
+    """Elige un nombre .bak libre para no sobrescribir copias anteriores."""
+    candidate = target.with_name(target.name + ".bak")
+    counter = 1
+    while os.path.lexists(candidate):
+        candidate = target.with_name(f"{target.name}.bak.{counter}")
+        counter += 1
+    return candidate
+
+
+def cmd_link() -> int:
+    if not SOURCE_ROOT.is_dir():
+        print(
+            f"Error: no existe el directorio {SOURCE_ROOT}",
+            file=sys.stderr,
+        )
+        return 1
+
+    created = unchanged = backed_up = errors = 0
+
+    for source in iter_sources():
+        rel = source.relative_to(SOURCE_ROOT)
+        target = HOME / rel
+
+        if link_points_to(target, source):
+            unchanged += 1
+            continue
+
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            print(
+                f"ERROR: no se pudo crear el directorio {display(target.parent)}: {exc}",
+                file=sys.stderr,
+            )
+            errors += 1
+            continue
+
+        if os.path.lexists(target):
+            backup = backup_name(target)
+            try:
+                os.rename(target, backup)
+            except OSError as exc:
+                print(
+                    f"ERROR: no se pudo respaldar {display(target)}: {exc}",
+                    file=sys.stderr,
+                )
+                errors += 1
+                continue
+            backed_up += 1
+            print(
+                f"AVISO: {display(target)} ya existía y no es un enlace nuestro; "
+                f"copia guardada en {display(backup)}"
+            )
+
+        try:
+            os.symlink(str(source), str(target))
+        except OSError as exc:
+            print(
+                f"ERROR: no se pudo crear el enlace {display(target)}: {exc}",
+                file=sys.stderr,
+            )
+            errors += 1
+            continue
+
+        created += 1
+        print(f"Enlazado: {display(target)} -> {source}")
+
+    print(
+        f"Resumen: {created} enlazado(s), {unchanged} ya correcto(s), "
+        f"{backed_up} respaldo(s)"
+        + (f", {errors} error(es)" if errors else "")
+    )
+    return 1 if errors else 0
+
+
+def cmd_status() -> int:
+    if not SOURCE_ROOT.is_dir():
+        print(
+            f"Error: no existe el directorio {SOURCE_ROOT}",
+            file=sys.stderr,
+        )
+        return 1
+
+    linked: list[tuple[Path, Path]] = []
+    missing: list[Path] = []
+    differing: list[Path] = []
+
+    for source in iter_sources():
+        rel = source.relative_to(SOURCE_ROOT)
+        target = HOME / rel
+
+        if link_points_to(target, source):
+            linked.append((target, source))
+        elif not os.path.lexists(target):
+            missing.append(target)
+        else:
+            differing.append(target)
+
+    def print_section(title: str, entries: list[str]) -> None:
+        print(f"{title} ({len(entries)}):")
+        if entries:
+            for entry in entries:
+                print(f"  {entry}")
+        else:
+            print("  (ninguno)")
+
+    print_section(
+        "Enlazados",
+        [f"{display(target)} -> {source}" for target, source in linked],
+    )
+    print_section("Faltan", [display(path) for path in missing])
+    print_section(
+        "Difieren",
+        [f"{display(path)} (existe y no es nuestro enlace)" for path in differing],
+    )
+    return 0
+
+
+def cmd_adopt(raw_path: str) -> int:
+    target = Path(raw_path).expanduser()
+    if not target.is_absolute():
+        target = Path.cwd() / target
+    target = Path(os.path.abspath(target))
+
+    try:
+        rel = target.relative_to(HOME)
+    except ValueError:
+        print(
+            f"Error: {raw_path} no está dentro de {display(HOME)}; "
+            f"no se puede ubicar dentro de home/",
+            file=sys.stderr,
+        )
+        return 1
+
+    if rel == Path("."):
+        print("Error: no se puede adoptar el directorio home", file=sys.stderr)
+        return 1
+
+    dest = SOURCE_ROOT / rel
+
+    # Ya enlazado al fichero del repo: no hay nada que hacer.
+    if link_points_to(target, dest):
+        if os.path.lexists(dest):
+            print(f"Ya estaba adoptado: {display(target)} -> {dest}")
+            return 0
+        print(
+            f"Error: {display(target)} enlaza a {dest}, pero ese fichero no existe en el repo",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not os.path.lexists(target):
+        if os.path.lexists(dest):
+            # El fichero ya está en el repo pero falta el enlace: lo recreamos.
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(str(dest), str(target))
+            except OSError as exc:
+                print(
+                    f"ERROR: no se pudo crear el enlace {display(target)}: {exc}",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"Enlazado: {display(target)} -> {dest} (ya estaba en el repo)")
+            return 0
+        print(f"Error: no existe {display(target)}", file=sys.stderr)
+        return 1
+
+    if os.path.isdir(target) and not target.is_symlink():
+        print(
+            f"Error: {display(target)} es un directorio; adopt solo admite ficheros",
+            file=sys.stderr,
+        )
+        return 1
+
+    if os.path.lexists(dest):
+        print(
+            f"Error: ya existe {dest} en el repo; no se sobrescribe",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(target, dest)
+    except OSError as exc:
+        print(
+            f"ERROR: no se pudo mover {display(target)} a {dest}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        os.symlink(str(dest), str(target))
+    except OSError as exc:
+        # Si no se pudo enlazar, intentamos dejar el fichero donde estaba.
+        try:
+            os.rename(dest, target)
+        except OSError:
+            pass
+        print(
+            f"ERROR: no se pudo crear el enlace {display(target)}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"Adoptado: {display(target)} -> {dest}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="dotfiles",
+        description="Gestiona dotfiles mediante enlaces simbólicos desde repo/home/ a $HOME.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    subparsers.add_parser("link", help="crea los enlaces simbólicos que falten")
+    subparsers.add_parser("status", help="muestra el estado de los enlaces")
+    adopt_parser = subparsers.add_parser(
+        "adopt", help="mueve un fichero existente al repo y lo enlaza"
+    )
+    adopt_parser.add_argument("fichero", help="fichero a adoptar (dentro de $HOME)")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "link":
+        return cmd_link()
+    if args.command == "status":
+        return cmd_status()
+    if args.command == "adopt":
+        return cmd_adopt(args.fichero)
+    parser.error(f"comando desconocido: {args.command}")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
